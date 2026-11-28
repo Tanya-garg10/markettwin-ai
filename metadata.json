@@ -1,0 +1,6 @@
+{
+  "name": "MarketTwin AI",
+  "description": "Simulate the Market. Master Your Decisions. AI-powered portfolio digital twin, what-if scenario simulator, and investment intelligence platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
