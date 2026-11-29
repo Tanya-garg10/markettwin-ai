@@ -55,9 +55,9 @@ MarketTwin AI is an AI-powered investment intelligence platform that creates a d
 Copy `.env.example` to `.env` and configure:
 
 - `GEMINI_API_KEY` — Server-side Google Gemini API key
-- `TRUE_MARKETS_API_KEY` — Server-side True Markets Gateway organization key (optional; demo mode is clearly labelled when unset)
-- `TRUE_MARKETS_ORG_ID` — Organization identifier for True Markets Gateway
-- `TRUE_MARKETS_API_BASE_URL` — Gateway HTTPS endpoint (default `https://api.truemarkets.io`)
+- `TRUE_MARKETS_API_KEY` — Server-side True Markets Gateway **organization API key JSON** (paste the full key file content, or use `TRUE_MARKETS_KEY_FILE` for a file path). Optional; demo mode is clearly labelled when unset. Get it from the [True Markets dashboard](https://dashboard.truemarkets.co) → organization → API keys.
+- `TRUE_MARKETS_ORG_ID` — Optional organization identifier (also embedded in the minted token)
+- `TRUE_MARKETS_API_BASE_URL` — Gateway HTTPS endpoint (default `https://api.truemarkets.co`)
 - `VITE_FIREBASE_API_KEY` / `VITE_FIREBASE_AUTH_DOMAIN` / `VITE_FIREBASE_PROJECT_ID` / `VITE_FIREBASE_APP_ID` — Optional Firebase Web SDK configuration
 - `PORT` — Server port (default `3000`)
 
