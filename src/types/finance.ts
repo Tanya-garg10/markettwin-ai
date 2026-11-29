@@ -301,6 +301,39 @@ export interface GatewayAssetItem {
   referencePriceUsd: number;
   source: DataSourceType;
   timestamp: string;
+  assetId?: string;
+}
+
+export interface GatewayUser {
+  userId: string;
+  externalRefId: string;
+  wallets: Array<{ address: string; chain_family: string }>;
+}
+
+export type GatewayOrderStatus =
+  | 'initialized'
+  | 'pending'
+  | 'cancel_pending'
+  | 'complete'
+  | 'canceled'
+  | 'active'
+  | 'failed';
+
+export interface GatewayOrder {
+  orderId: string;
+  status: GatewayOrderStatus | string;
+  venue?: string;
+  payloads?: Array<{ digest: string; payload: string }>;
+  quote?: {
+    base_asset?: string;
+    quote_asset?: string;
+    qty?: string;
+    qty_out?: string;
+    fee?: string;
+    fee_asset?: string;
+    issues?: string[];
+  };
+  createdAt?: string;
 }
 
 export interface GatewayQuote {

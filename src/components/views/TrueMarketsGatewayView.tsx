@@ -9,16 +9,23 @@ import {
   Wallet,
 } from 'lucide-react';
 import {
+  createLiveGatewayOrder,
+  executeLiveGatewayOrder,
   fetchGatewayAssets,
+  fetchGatewayBalances,
   fetchGatewayStatus,
+  fetchLiveGatewayOrder,
   prepareGatewayOrder,
+  provisionGatewayUser,
   requestGatewayQuote,
 } from '../../services/apiClient';
 import type {
   CurrencyCode,
   GatewayAssetItem,
+  GatewayOrder,
   GatewayQuote,
   GatewayStatus,
+  GatewayUser,
   PreparedOrder,
 } from '../../types/finance';
 import { formatCurrency } from '../../utils/calculations';
@@ -52,6 +59,21 @@ export const TrueMarketsGatewayView: React.FC<TrueMarketsGatewayViewProps> = ({
   const [prepLoading, setPrepLoading] = useState(false);
   const [preparedOrder, setPreparedOrder] = useState<PreparedOrder | null>(null);
   const [quoteSecondsLeft, setQuoteSecondsLeft] = useState<number>(0);
+
+  // Live trading state
+  const [liveRefId, setLiveRefId] = useState<string>(() => {
+    try {
+      return localStorage.getItem('mt_gateway_ref') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [liveUser, setLiveUser] = useState<GatewayUser | null>(null);
+  const [liveBalances, setLiveBalances] = useState<Array<Record<string, unknown>>>([]);
+  const [liveConsent, setLiveConsent] = useState(false);
+  const [liveLoading, setLiveLoading] = useState(false);
+  const [liveResult, setLiveResult] = useState<GatewayOrder | null>(null);
+  const [liveMessage, setLiveMessage] = useState<string>('');
 
   const loadGatewayData = async () => {
     setLoadingAssets(true);
@@ -128,6 +150,103 @@ export const TrueMarketsGatewayView: React.FC<TrueMarketsGatewayViewProps> = ({
       setError(err instanceof Error ? err.message : 'Failed to prepare unsigned order.');
     } finally {
       setPrepLoading(false);
+    }
+  };
+
+  const handleProvisionUser = async () => {
+    const refId = liveRefId.trim() || `mt_user_${crypto.randomUUID().slice(0, 8)}`;
+    setLiveRefId(refId);
+    try {
+      localStorage.setItem('mt_gateway_ref', refId);
+    } catch {
+      // ignore
+    }
+    setLiveLoading(true);
+    setError(null);
+    setLiveMessage('');
+    try {
+      const user = await provisionGatewayUser(refId);
+      setLiveUser(user);
+      setLiveMessage(`Gateway user ready: ${user.userId}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to provision Gateway user.');
+    } finally {
+      setLiveLoading(false);
+    }
+  };
+
+  const handleRefreshBalances = async () => {
+    if (!liveRefId.trim()) return;
+    setLiveLoading(true);
+    setError(null);
+    try {
+      const res = await fetchGatewayBalances(liveRefId.trim());
+      setLiveUser(res.user);
+      setLiveBalances(res.balances);
+      setLiveMessage('Balances refreshed.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load balances.');
+    } finally {
+      setLiveLoading(false);
+    }
+  };
+
+  const handleLiveTrade = async () => {
+    if (!activeQuote || !liveConsent) return;
+    const refId = liveRefId.trim();
+    if (!refId) {
+      setError('Set an External Ref ID first (provision your Gateway user).');
+      return;
+    }
+    setLiveLoading(true);
+    setError(null);
+    setLiveResult(null);
+    setLiveMessage('Creating order on True Markets Gateway...');
+    try {
+      // BUY: qty in quote asset (USD notional). SELL: qty in base asset.
+      const isBuy = activeQuote.side === 'BUY';
+      const qty = isBuy ? String(activeQuote.notionalUsd) : String(activeQuote.estimatedQuantity);
+      const qtyUnit = isBuy ? 'quote' : 'base';
+
+      const created = await createLiveGatewayOrder({
+        externalRefId: refId,
+        symbol: activeQuote.symbol,
+        side: activeQuote.side,
+        qty,
+        qtyUnit,
+        type: 'market',
+      });
+
+      let finalOrder: GatewayOrder = created;
+      if (created.orderId && created.requiresExecution) {
+        setLiveMessage(`Order ${created.orderId} created — signing payloads and executing...`);
+        finalOrder = await executeLiveGatewayOrder(created.orderId, refId);
+      }
+
+      // Poll status a few times for near-final state
+      if (finalOrder.orderId && !['complete', 'failed', 'canceled', 'active'].includes(finalOrder.status)) {
+        for (let i = 0; i < 4; i++) {
+          await new Promise((r) => setTimeout(r, 2000));
+          try {
+            finalOrder = await fetchLiveGatewayOrder(finalOrder.orderId, refId);
+            if (['complete', 'failed', 'canceled', 'active'].includes(finalOrder.status)) break;
+          } catch {
+            break;
+          }
+        }
+      }
+
+      setLiveResult(finalOrder);
+      setLiveMessage(
+        finalOrder.status === 'complete'
+          ? 'Order filled successfully.'
+          : `Order status: ${finalOrder.status}`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Live order failed.');
+      setLiveMessage('');
+    } finally {
+      setLiveLoading(false);
     }
   };
 
@@ -476,6 +595,122 @@ export const TrueMarketsGatewayView: React.FC<TrueMarketsGatewayViewProps> = ({
               </div>
             )}
           </div>
+
+          {/* Live Trading Execution (only when org credentials configured) */}
+          {status?.configured && (
+            <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/5 p-5 space-y-4">
+              <div className="flex items-center gap-2">
+                <Wallet className="w-4 h-4 text-emerald-500" />
+                <h3 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+                  Live Order Execution
+                </h3>
+                <span className="ml-auto text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-300">
+                  Real Funds
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
+                    External Ref ID (your customer id)
+                  </label>
+                  <input
+                    type="text"
+                    value={liveRefId}
+                    onChange={(e) => setLiveRefId(e.target.value)}
+                    placeholder="cust_123 or email"
+                    className="w-full rounded-lg border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-slate-900 px-3 py-2 text-xs font-mono text-slate-900 dark:text-white"
+                  />
+                </div>
+                <div className="flex items-end gap-2">
+                  <button
+                    type="button"
+                    onClick={handleProvisionUser}
+                    disabled={liveLoading}
+                    className="flex-1 py-2 px-3 text-xs font-semibold rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 cursor-pointer disabled:opacity-50"
+                  >
+                    Provision User
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleRefreshBalances}
+                    disabled={liveLoading || !liveRefId.trim()}
+                    className="flex-1 py-2 px-3 text-xs font-semibold rounded-lg border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-white/5 hover:bg-slate-100 dark:hover:bg-white/10 text-slate-800 dark:text-white cursor-pointer disabled:opacity-50"
+                  >
+                    Balances
+                  </button>
+                </div>
+              </div>
+
+              {liveUser && (
+                <div className="rounded-lg border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-white/4 p-3 text-[11px] space-y-1">
+                  <p className="font-mono text-slate-700 dark:text-slate-300">
+                    user_id: {liveUser.userId}
+                  </p>
+                  {liveUser.wallets.map((w) => (
+                    <p key={w.chain_family} className="font-mono text-slate-500 dark:text-slate-400 truncate">
+                      {w.chain_family}: {w.address}
+                    </p>
+                  ))}
+                  {liveBalances.length > 0 && (
+                    <div className="pt-1 flex flex-wrap gap-2">
+                      {liveBalances.slice(0, 6).map((b, i) => (
+                        <span
+                          key={i}
+                          className="px-2 py-0.5 rounded bg-white dark:bg-white/5 border border-slate-200 dark:border-white/10 font-mono"
+                        >
+                          {String(b.symbol || b.asset || '?')}: {String(b.available ?? b.balance ?? '0')}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <label className="flex items-start gap-2.5 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={liveConsent}
+                  onChange={(e) => setLiveConsent(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 accent-emerald-500 cursor-pointer"
+                />
+                <span>
+                  I understand this submits a <strong>real market order</strong> that moves actual
+                  funds from the Gateway user's wallet. Orders execute on-chain and cannot be
+                  undone.
+                </span>
+              </label>
+
+              <button
+                type="button"
+                disabled={!activeQuote || isQuoteExpired || !liveConsent || liveLoading}
+                onClick={handleLiveTrade}
+                className="w-full py-2.5 px-4 text-xs font-semibold rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-white cursor-pointer"
+              >
+                {liveLoading
+                  ? 'Processing Live Order...'
+                  : `Execute Live ${activeQuote?.side || 'BUY'} ${activeQuote?.symbol || ''}`}
+              </button>
+
+              {liveMessage && (
+                <p className="text-[11px] text-emerald-700 dark:text-emerald-300">{liveMessage}</p>
+              )}
+
+              {liveResult && (
+                <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs space-y-1">
+                  <p className="font-semibold text-emerald-800 dark:text-emerald-200">
+                    Order {liveResult.orderId} — {liveResult.status}
+                    {liveResult.venue ? ` · venue: ${liveResult.venue}` : ''}
+                  </p>
+                  {liveResult.quote?.issues && liveResult.quote.issues.length > 0 && (
+                    <p className="text-amber-600 dark:text-amber-300">
+                      {liveResult.quote.issues.join('; ')}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </div>

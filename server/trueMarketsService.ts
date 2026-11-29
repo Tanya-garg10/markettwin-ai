@@ -1,12 +1,19 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { JsonWebKey as NodeJsonWebKey } from 'node:crypto';
 import type {
   GatewayAssetItem,
+  GatewayOrder,
   GatewayQuote,
   GatewayStatus,
+  GatewayUser,
   PreparedOrder,
 } from '../src/types/finance.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 const DEMO_GATEWAY_ASSETS: GatewayAssetItem[] = [
   {
@@ -78,7 +85,10 @@ const DEMO_GATEWAY_ASSETS: GatewayAssetItem[] = [
 ];
 
 const preparedOrderStore = new Map<string, PreparedOrder>();
+const pendingLiveOrders = new Map<string, { payloads: string[]; externalRefId: string; createdAt: number }>();
+const gatewayUserCache = new Map<string, GatewayUser>();
 const DEFAULT_BASE_URL = 'https://api.truemarkets.co';
+const SIGNER_KEY_PATH = path.resolve(__dirname, '..', 'data', 'gateway-signer.json');
 
 interface GatewayApiKey {
   keyId: string;
@@ -241,7 +251,7 @@ async function getOrganizationToken(): Promise<CachedToken> {
   return tokenMintInFlight;
 }
 
-async function getOrgHeaders(): Promise<Record<string, string>> {
+async function getOrgHeaders(forUserId?: string): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'application/json',
@@ -251,6 +261,9 @@ async function getOrgHeaders(): Promise<Record<string, string>> {
   const orgId = process.env.TRUE_MARKETS_ORG_ID?.trim();
   if (orgId) {
     headers['X-Organization-Id'] = orgId;
+  }
+  if (forUserId) {
+    headers['TM-On-Behalf-Of'] = forUserId;
   }
   return headers;
 }
@@ -332,6 +345,7 @@ export async function fetchGatewayAssets(): Promise<{
           referencePriceUsd: Number(item.price || item.reference_price_usd || item.referencePriceUsd || 0),
           source: 'TRUE_MARKETS_LIVE' as const,
           timestamp: String(item.timestamp || new Date().toISOString()),
+          assetId: item.id ? String(item.id) : undefined,
         };
       });
 
@@ -520,4 +534,380 @@ export function prepareGatewayOrder(params: {
 
 export function getPreparedOrderStatus(orderId: string): PreparedOrder | null {
   return preparedOrderStore.get(orderId) ?? null;
+}
+
+// ---------------------------------------------------------------------------
+// Live trading: signer key, user provisioning, order create/execute/status
+// ---------------------------------------------------------------------------
+
+interface SignerKey {
+  signerPrivateKeyHex: string;
+  signerPublicKeyHex: string; // compressed P-256, 66 hex chars
+}
+
+function generateSignerKeyPair(): SignerKey {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', {
+    namedCurve: 'P-256',
+  });
+  const jwk = privateKey.export({ format: 'jwk' }) as NodeJsonWebKey;
+  const privateKeyHex = Buffer.from(String(jwk.d), 'base64url').toString('hex');
+
+  // Compressed public key (02/03 prefix || x || y), 33 bytes -> 66 hex chars
+  const spki = publicKey.export({ format: 'der', type: 'spki' });
+  // Last 65 bytes of the SPKI DER are the uncompressed point 0x04||x||y
+  const point = spki.subarray(spki.length - 65);
+  const x = point.subarray(1, 33);
+  const y = point.subarray(33, 65);
+  const prefix = (y[y.length - 1] & 1) === 1 ? 0x03 : 0x02;
+  const compressed = Buffer.concat([Buffer.from([prefix]), x]);
+
+  return {
+    signerPrivateKeyHex: privateKeyHex,
+    signerPublicKeyHex: compressed.toString('hex'),
+  };
+}
+
+export function getSignerKey(): SignerKey {
+  const envRaw = process.env.TRUE_MARKETS_SIGNER_KEY?.trim();
+  if (envRaw) {
+    try {
+      const parsed = JSON.parse(envRaw) as {
+        signer_private_key?: string;
+        signer_public_key?: string;
+      };
+      if (parsed.signer_private_key && parsed.signer_public_key) {
+        return {
+          signerPrivateKeyHex: parsed.signer_private_key,
+          signerPublicKeyHex: parsed.signer_public_key,
+        };
+      }
+    } catch {
+      // fall through to file/auto-generate
+    }
+  }
+
+  try {
+    const parsed = JSON.parse(fs.readFileSync(SIGNER_KEY_PATH, 'utf8')) as SignerKey;
+    if (parsed.signerPrivateKeyHex && parsed.signerPublicKeyHex) return parsed;
+  } catch {
+    // not present yet
+  }
+
+  const generated = generateSignerKeyPair();
+  try {
+    fs.mkdirSync(path.dirname(SIGNER_KEY_PATH), { recursive: true });
+    fs.writeFileSync(SIGNER_KEY_PATH, JSON.stringify(generated, null, 2), { mode: 0o600 });
+  } catch {
+    // read-only filesystem: key stays in memory for this process
+  }
+  return generated;
+}
+
+function signerPrivateKeyObject(signer: SignerKey) {
+  const dB64 = Buffer.from(signer.signerPrivateKeyHex, 'hex').toString('base64url');
+  // Reconstruct the JWK private key; x/y are not needed by node:crypto for signing
+  // but createPrivateKey accepts a JWK with only d for EC? It requires full key.
+  // Build via ECDH public point instead (matches docs approach).
+  const ecdh = crypto.createECDH('prime256v1');
+  ecdh.setPrivateKey(Buffer.from(signer.signerPrivateKeyHex, 'hex'));
+  const point = ecdh.getPublicKey(); // 0x04 || x || y (uncompressed)
+  return crypto.createPrivateKey({
+    format: 'jwk',
+    key: {
+      kty: 'EC',
+      crv: 'P-256',
+      d: dB64,
+      x: point.subarray(1, 33).toString('base64url'),
+      y: point.subarray(33).toString('base64url'),
+    } as NodeJsonWebKey,
+  });
+}
+
+/**
+ * Turnkey stamp: sign the payload's UTF-8 bytes with ECDSA P-256/SHA-256 (DER hex),
+ * wrap in {publicKey, signature, scheme} JSON, base64url-encode.
+ */
+function stampPayload(payload: string, signer: SignerKey): string {
+  const signatureDerHex = crypto
+    .sign('sha256', Buffer.from(payload, 'utf8'), signerPrivateKeyObject(signer))
+    .toString('hex');
+  const envelope = JSON.stringify({
+    publicKey: signer.signerPublicKeyHex,
+    signature: signatureDerHex,
+    scheme: 'SIGNATURE_SCHEME_TK_API_P256',
+  });
+  return Buffer.from(envelope, 'utf8').toString('base64url');
+}
+
+function sanitizeExternalRefId(raw: string): string {
+  const cleaned = raw.trim().replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64);
+  if (!cleaned) throw new Error('externalRefId is required.');
+  return cleaned.startsWith('mt_') ? cleaned : `mt_${cleaned}`;
+}
+
+function gatewayApiError(context: string, status: number, body: string): Error {
+  let detail = '';
+  try {
+    const parsed = JSON.parse(body) as { error?: { code?: string; message?: string }; code?: string; message?: string };
+    detail = parsed?.error?.message || parsed?.message || parsed?.error?.code || parsed?.code || '';
+  } catch {
+    detail = body.slice(0, 200);
+  }
+  return new Error(`${context} failed (HTTP ${status})${detail ? `: ${detail}` : ''}`);
+}
+
+async function gatewayFetch(
+  path: string,
+  init: { method?: string; body?: unknown; forUserId?: string } = {},
+): Promise<{ status: number; json: unknown }> {
+  const baseUrl = validateGatewayBaseUrl(process.env.TRUE_MARKETS_API_BASE_URL);
+  const headers = await getOrgHeaders(init.forUserId);
+  const response = await fetch(`${baseUrl}${path}`, {
+    method: init.method || 'GET',
+    headers,
+    body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+    signal: AbortSignal.timeout(15000),
+  });
+  const text = await response.text();
+  let json: unknown = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    json = { raw: text.slice(0, 500) };
+  }
+  return { status: response.status, json };
+}
+
+async function getOrganizationId(): Promise<string> {
+  const token = await getOrganizationToken();
+  if (!token.organizationId) {
+    throw new Error('Could not resolve organization_id from the Gateway token. Set TRUE_MARKETS_ORG_ID.');
+  }
+  return token.organizationId;
+}
+
+export async function ensureGatewayUser(externalRefIdRaw: string): Promise<GatewayUser> {
+  const externalRefId = sanitizeExternalRefId(externalRefIdRaw);
+  const cached = gatewayUserCache.get(externalRefId);
+  if (cached) return cached;
+
+  const orgId = await getOrganizationId();
+  const signer = getSignerKey();
+  const base = validateGatewayBaseUrl(process.env.TRUE_MARKETS_API_BASE_URL);
+
+  // Look up existing user by external_ref_id first (idempotent).
+  const lookup = await gatewayFetch(
+    `/v1/account/organizations/${orgId}/users?external_ref_id=${encodeURIComponent(externalRefId)}`,
+  );
+  if (lookup.status === 200) {
+    const page = lookup.json as { data?: Array<Record<string, unknown>> };
+    const existing = page?.data?.[0];
+    if (existing?.user_id) {
+      const user: GatewayUser = {
+        userId: String(existing.user_id),
+        externalRefId: String(existing.external_ref_id || externalRefId),
+        wallets: Array.isArray(existing.wallets)
+          ? (existing.wallets as Array<{ address: string; chain_family: string }>)
+          : [],
+      };
+      gatewayUserCache.set(externalRefId, user);
+      return user;
+    }
+  } else if (lookup.status !== 404) {
+    throw gatewayApiError('Gateway user lookup', lookup.status, JSON.stringify(lookup.json));
+  }
+
+  // Create user; 503 means wallets still provisioning — retry the same request.
+  let lastError: Error | null = null;
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    const created = await gatewayFetch(`/v1/account/organizations/${orgId}/users`, {
+      method: 'POST',
+      body: { external_ref_id: externalRefId, signer_public_key: signer.signerPublicKeyHex },
+    });
+    if (created.status === 201 || created.status === 200) {
+      const raw = created.json as Record<string, unknown>;
+      const wallets = Array.isArray(raw.wallets)
+        ? (raw.wallets as Array<{ address: string; chain_family: string }>)
+        : [];
+      if (wallets.length === 0 && attempt < 5) {
+        await new Promise((r) => setTimeout(r, 2000));
+        continue;
+      }
+      const user: GatewayUser = {
+        userId: String(raw.user_id),
+        externalRefId,
+        wallets,
+      };
+      gatewayUserCache.set(externalRefId, user);
+      return user;
+    }
+    if (created.status === 503 && attempt < 5) {
+      await new Promise((r) => setTimeout(r, 2000));
+      continue;
+    }
+    lastError = gatewayApiError('Gateway user creation', created.status, JSON.stringify(created.json));
+    break;
+  }
+  void base;
+  throw lastError || new Error('Gateway user creation failed.');
+}
+
+async function resolveAssetId(symbol: string): Promise<{ assetId?: string; baseAsset: string }> {
+  try {
+    const { assets } = await fetchGatewayAssets();
+    const match = assets.find(
+      (a) => a.symbol.toUpperCase() === symbol.toUpperCase() && a.assetId,
+    );
+    if (match?.assetId) return { assetId: match.assetId, baseAsset: symbol.toUpperCase() };
+  } catch {
+    // fall back to legacy base_asset identifier
+  }
+  return { baseAsset: symbol.toUpperCase() };
+}
+
+export async function createLiveGatewayOrder(params: {
+  externalRefId: string;
+  symbol: string;
+  side: 'BUY' | 'SELL';
+  qty: string;
+  qtyUnit: 'base' | 'quote';
+  type?: 'market' | 'limit';
+  price?: string;
+}): Promise<GatewayOrder & { requiresExecution: boolean }> {
+  if (!loadGatewayApiKey()) {
+    throw new Error('True Markets Gateway is not configured (demo mode).');
+  }
+  const user = await ensureGatewayUser(params.externalRefId);
+  const { assetId, baseAsset } = await resolveAssetId(params.symbol);
+  const side = params.side === 'SELL' ? 'sell' : 'buy';
+  const qtyUnit = params.qtyUnit;
+
+  if (qtyUnit === 'quote' && side !== 'buy') {
+    throw new Error('qty_unit "quote" is only valid for buy orders.');
+  }
+  if (qtyUnit === 'base' && params.type === 'limit' && !params.price) {
+    throw new Error('Limit orders require a price.');
+  }
+
+  const body: Record<string, unknown> = {
+    qty: String(params.qty),
+    qty_unit: qtyUnit,
+    side,
+    type: params.type || 'market',
+  };
+  if (assetId) body.asset_id = assetId;
+  else body.base_asset = baseAsset;
+  if (params.price) body.price = String(params.price);
+
+  const res = await gatewayFetch('/v1/gateway/orders', {
+    method: 'POST',
+    body,
+    forUserId: user.userId,
+  });
+
+  if (res.status === 201 || res.status === 200) {
+    const raw = res.json as Record<string, unknown>;
+    const orderId = String(raw.order_id || '');
+    const payloads = Array.isArray(raw.payloads)
+      ? (raw.payloads as Array<{ payload?: string }>).map((p) => String(p.payload || '')).filter(Boolean)
+      : [];
+    if (orderId && payloads.length > 0) {
+      pendingLiveOrders.set(orderId, {
+        payloads,
+        externalRefId: user.externalRefId,
+        createdAt: Date.now(),
+      });
+      // opportunistic cleanup of stale entries
+      for (const [id, entry] of pendingLiveOrders) {
+        if (Date.now() - entry.createdAt > 10 * 60 * 1000) pendingLiveOrders.delete(id);
+      }
+    }
+    return {
+      orderId,
+      status: String(raw.status || 'initialized'),
+      venue: raw.venue ? String(raw.venue) : undefined,
+      quote: raw.quote as GatewayOrder['quote'],
+      requiresExecution: payloads.length > 0,
+    };
+  }
+  throw gatewayApiError('Gateway order creation', res.status, JSON.stringify(res.json));
+}
+
+export async function executeLiveGatewayOrder(params: {
+  externalRefId: string;
+  orderId: string;
+}): Promise<GatewayOrder> {
+  if (!loadGatewayApiKey()) {
+    throw new Error('True Markets Gateway is not configured (demo mode).');
+  }
+  const pending = pendingLiveOrders.get(params.orderId);
+  if (!pending) {
+    throw new Error(
+      'No pending payloads found for this order. It may have already been executed or expired — check order status.',
+    );
+  }
+  const user = await ensureGatewayUser(params.externalRefId);
+  const signer = getSignerKey();
+  const signatures = pending.payloads.map((p) => stampPayload(p, signer));
+
+  const res = await gatewayFetch(`/v1/gateway/orders/${encodeURIComponent(params.orderId)}/execute`, {
+    method: 'POST',
+    body: { signatures, auth_type: 'api_key' },
+    forUserId: user.userId,
+  });
+
+  pendingLiveOrders.delete(params.orderId);
+
+  if (res.status === 200 || res.status === 201) {
+    const raw = res.json as Record<string, unknown>;
+    return {
+      orderId: params.orderId,
+      status: String(raw.status || 'pending'),
+    };
+  }
+  if (res.status === 409) {
+    // already_submitted — transaction already landed; report current status
+    return getLiveGatewayOrder({ externalRefId: params.externalRefId, orderId: params.orderId });
+  }
+  throw gatewayApiError('Gateway order execution', res.status, JSON.stringify(res.json));
+}
+
+export async function getLiveGatewayOrder(params: {
+  externalRefId: string;
+  orderId: string;
+}): Promise<GatewayOrder> {
+  if (!loadGatewayApiKey()) {
+    throw new Error('True Markets Gateway is not configured (demo mode).');
+  }
+  const user = await ensureGatewayUser(params.externalRefId);
+  const res = await gatewayFetch(`/v1/gateway/orders/${encodeURIComponent(params.orderId)}`, {
+    forUserId: user.userId,
+  });
+  if (res.status === 200) {
+    const raw = res.json as Record<string, unknown>;
+    return {
+      orderId: params.orderId,
+      status: String(raw.status || 'unknown'),
+      venue: raw.venue ? String(raw.venue) : undefined,
+      quote: raw.quote as GatewayOrder['quote'],
+    };
+  }
+  throw gatewayApiError('Gateway order status', res.status, JSON.stringify(res.json));
+}
+
+export async function getLiveGatewayBalances(externalRefIdRaw: string): Promise<{
+  user: GatewayUser;
+  balances: Array<Record<string, unknown>>;
+}> {
+  if (!loadGatewayApiKey()) {
+    throw new Error('True Markets Gateway is not configured (demo mode).');
+  }
+  const user = await ensureGatewayUser(externalRefIdRaw);
+  const res = await gatewayFetch('/v1/gateway/balances', { forUserId: user.userId });
+  if (res.status === 200) {
+    const raw = res.json as { data?: Array<Record<string, unknown>> } | Array<Record<string, unknown>>;
+    const balances = Array.isArray(raw) ? raw : Array.isArray(raw?.data) ? raw.data : [];
+    return { user, balances };
+  }
+  throw gatewayApiError('Gateway balances', res.status, JSON.stringify(res.json));
 }

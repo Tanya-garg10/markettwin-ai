@@ -8,8 +8,13 @@ import {
   generatePortfolioIntelligence,
 } from './server/geminiService.ts';
 import {
+  createLiveGatewayOrder,
+  ensureGatewayUser,
+  executeLiveGatewayOrder,
   fetchGatewayAssets,
   getGatewayStatus,
+  getLiveGatewayBalances,
+  getLiveGatewayOrder,
   getPreparedOrderStatus,
   prepareGatewayOrder,
   requestGatewayQuote,
@@ -252,6 +257,105 @@ function extractReadableAiError(error: unknown, fallback: string): { status: num
       return;
     }
     res.json(order);
+  });
+
+  // ---- Live trading routes (require TRUE_MARKETS_API_KEY org credentials) ----
+
+  app.post('/api/gateway/live/user', async (req, res) => {
+    try {
+      const externalRefId = String((req.body as { externalRefId?: string })?.externalRefId || '').trim();
+      if (!externalRefId) {
+        res.status(400).json({ error: 'externalRefId is required.' });
+        return;
+      }
+      const user = await ensureGatewayUser(externalRefId);
+      res.json(user);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to provision Gateway user.';
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.get('/api/gateway/live/balances', async (req, res) => {
+    try {
+      const externalRefId = String(req.query.externalRefId || '').trim();
+      if (!externalRefId) {
+        res.status(400).json({ error: 'externalRefId query param is required.' });
+        return;
+      }
+      const data = await getLiveGatewayBalances(externalRefId);
+      res.json(data);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to load Gateway balances.';
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.post('/api/gateway/live/orders', async (req, res) => {
+    try {
+      const body = req.body as {
+        externalRefId?: string;
+        symbol?: string;
+        side?: 'BUY' | 'SELL';
+        qty?: string | number;
+        qtyUnit?: 'base' | 'quote';
+        type?: 'market' | 'limit';
+        price?: string;
+      };
+      if (!body?.externalRefId || !body?.symbol || !body?.qty) {
+        res.status(400).json({ error: 'externalRefId, symbol and qty are required.' });
+        return;
+      }
+      const order = await createLiveGatewayOrder({
+        externalRefId: String(body.externalRefId),
+        symbol: String(body.symbol),
+        side: body.side === 'SELL' ? 'SELL' : 'BUY',
+        qty: String(body.qty),
+        qtyUnit: body.qtyUnit === 'base' ? 'base' : 'quote',
+        type: body.type === 'limit' ? 'limit' : 'market',
+        price: body.price,
+      });
+      res.status(201).json(order);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to create Gateway order.';
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.post('/api/gateway/live/orders/:orderId/execute', async (req, res) => {
+    try {
+      const externalRefId = String((req.body as { externalRefId?: string })?.externalRefId || '').trim();
+      if (!externalRefId) {
+        res.status(400).json({ error: 'externalRefId is required.' });
+        return;
+      }
+      const order = await executeLiveGatewayOrder({
+        externalRefId,
+        orderId: req.params.orderId,
+      });
+      res.json(order);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to execute Gateway order.';
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.get('/api/gateway/live/orders/:orderId', async (req, res) => {
+    try {
+      const externalRefId = String(req.query.externalRefId || '').trim();
+      if (!externalRefId) {
+        res.status(400).json({ error: 'externalRefId query param is required.' });
+        return;
+      }
+      const order = await getLiveGatewayOrder({
+        externalRefId,
+        orderId: req.params.orderId,
+      });
+      res.json(order);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to load Gateway order.';
+      res.status(502).json({ error: message });
+    }
   });
 
   if (!isProduction) {

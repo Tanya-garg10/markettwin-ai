@@ -12,6 +12,8 @@ services:
         sync: false
       - key: TRUE_MARKETS_API_KEY
         sync: false
+      - key: TRUE_MARKETS_SIGNER_KEY
+        sync: false
       - key: TRUE_MARKETS_ORG_ID
         sync: false
       - key: TRUE_MARKETS_API_BASE_URL

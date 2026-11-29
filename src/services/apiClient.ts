@@ -1,8 +1,10 @@
 import type {
   AIAnalysisResponse,
   GatewayAssetItem,
+  GatewayOrder,
   GatewayQuote,
   GatewayStatus,
+  GatewayUser,
   PortfolioHealthReport,
   PortfolioSummary,
   PreparedOrder,
@@ -125,4 +127,67 @@ export async function prepareGatewayOrder(payload: {
     body: JSON.stringify(payload),
   });
   return parseJsonOrThrow<PreparedOrder>(res);
+}
+
+// ---- Live trading (requires server-side True Markets org credentials) ----
+
+export async function provisionGatewayUser(externalRefId: string): Promise<GatewayUser> {
+  const res = await fetch('/api/gateway/live/user', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ externalRefId }),
+  });
+  return parseJsonOrThrow<GatewayUser>(res);
+}
+
+export async function fetchGatewayBalances(externalRefId: string): Promise<{
+  user: GatewayUser;
+  balances: Array<Record<string, unknown>>;
+}> {
+  const res = await fetch(
+    `/api/gateway/live/balances?externalRefId=${encodeURIComponent(externalRefId)}`,
+  );
+  return parseJsonOrThrow(res);
+}
+
+export async function createLiveGatewayOrder(payload: {
+  externalRefId: string;
+  symbol: string;
+  side: 'BUY' | 'SELL';
+  qty: string;
+  qtyUnit: 'base' | 'quote';
+  type?: 'market' | 'limit';
+  price?: string;
+}): Promise<GatewayOrder & { requiresExecution: boolean }> {
+  const res = await fetch('/api/gateway/live/orders', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow(res);
+}
+
+export async function executeLiveGatewayOrder(
+  orderId: string,
+  externalRefId: string,
+): Promise<GatewayOrder> {
+  const res = await fetch(
+    `/api/gateway/live/orders/${encodeURIComponent(orderId)}/execute`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ externalRefId }),
+    },
+  );
+  return parseJsonOrThrow<GatewayOrder>(res);
+}
+
+export async function fetchLiveGatewayOrder(
+  orderId: string,
+  externalRefId: string,
+): Promise<GatewayOrder> {
+  const res = await fetch(
+    `/api/gateway/live/orders/${encodeURIComponent(orderId)}?externalRefId=${encodeURIComponent(externalRefId)}`,
+  );
+  return parseJsonOrThrow<GatewayOrder>(res);
 }
